@@ -9,12 +9,14 @@ The database is a small fake that answers each query by looking at the SQL it wa
 depend on the order of the queries. The steps, the clock, the sleep, the agent and the webhook are replaced.
 These tests check the executor's own decisions, not SQLAlchemy or Postgres.
 """
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from worker.app import executor
 from worker.app.exceptions import InvalidPipelineRunStatusError, ObservabilityRecordingError, UnknownStepTypeError
@@ -34,6 +36,9 @@ class FakeResult:
     def scalar_one(self):
         return self.value
 
+    def one_or_none(self):
+        return self.value
+
     def scalars(self):
         return SimpleNamespace(all=lambda: self.items)
 
@@ -44,7 +49,7 @@ class FakeDatabase:
     def __init__(self, steps, breaker, run_status, callback_url, failed_runs):
         self.run = SimpleNamespace(
             id=1, pipeline_id=7, tenant_id=3, status=run_status, started_at=None, updated_at=None,
-            ended_at=None, error_type=None, error_message=None, retry_count=0,
+            ended_at=None, error_type=None, error_message=None, retry_count=0, attempts=0,
         )
         self.steps = steps
         self.breaker = breaker
@@ -53,6 +58,7 @@ class FakeDatabase:
         self.commits = 0
         self.rollbacks = 0
         self.another_worker_first = False
+        self.claim_error = None  # the database error a claim of the run raises, if any
 
     async def execute(self, statement):
         sql = str(statement)
@@ -60,6 +66,9 @@ class FakeDatabase:
             return self._update_run(statement)
         if sql.startswith("UPDATE pipeline_circuit_breakers"):
             return self._update_breaker(statement)
+        if "FOR UPDATE" in sql:
+            # the check that the worker still owns the run, which reads its attempt number and status
+            return FakeResult(self.run)
         if "count(" in sql:
             return FakeResult(self.failed_runs)
         if "FROM pipeline_circuit_breakers" in sql:
@@ -78,9 +87,14 @@ class FakeDatabase:
         required_status = params["status_1"]
         if self.run is None or self.run.status != required_status:
             return FakeResult(rowcount=0)
+        if params.get("status") == "running" and self.claim_error:
+            raise IntegrityError("UPDATE pipeline_runs", {}, Exception(self.claim_error))
         for column, value in params.items():
             if not column.endswith("_1") and column != "id":
                 setattr(self.run, column, value)
+        if params.get("status") == "running":  # a claim: counts the attempt and returns its number
+            self.run.attempts += 1
+            return FakeResult(value=self.run.attempts, rowcount=1)
         return FakeResult(rowcount=1)
 
     def _update_breaker(self, statement):
@@ -125,6 +139,8 @@ class FakeSessionFactory:
 class FakeLeaseKeeper:
     """Stands in for the heartbeat, which has its own tests in test_lease.py."""
 
+    lost = False
+
     async def stop(self):
         pass
 
@@ -136,6 +152,7 @@ class Harness:
     recorded: list = field(default_factory=list)
     webhooks: list = field(default_factory=list)
     agent: AsyncMock = None
+    woken: AsyncMock = None
     calls: list = field(default_factory=list)
 
     async def run(self):
@@ -180,7 +197,9 @@ def harness(monkeypatch):
         monkeypatch.setattr(executor, "async_session", FakeSessionFactory(database))
         monkeypatch.setattr(executor, "now_naive", lambda: NOW)
         monkeypatch.setattr(executor, "asyncio", SimpleNamespace(sleep=fake_sleep, create_task=lambda coro: coro))
-        monkeypatch.setattr(executor, "start_lease_keeper", lambda run_id: FakeLeaseKeeper())
+        monkeypatch.setattr(executor, "start_lease_keeper", lambda run_id, attempt: FakeLeaseKeeper())
+        h.woken = AsyncMock()  # the queue is not part of these tests
+        monkeypatch.setattr(executor, "wake_waiting_run", h.woken)
         monkeypatch.setattr(executor, "run_observability_recording", fake_record)
         monkeypatch.setattr(executor, "dispatch_webhook_callback", fake_webhook)
 
@@ -492,6 +511,179 @@ async def test_when_another_worker_made_it_half_open_first_this_run_goes_ahead_t
     assert h.database.run.status == "success" and h.calls == ["ok"]
 
 
+# ---- the next waiting run is woken when a pipeline becomes free ----
+
+
+async def test_when_a_run_succeeds_the_next_waiting_run_of_its_pipeline_is_woken(harness):
+    h = harness([step(1, "ok")])
+
+    await h.run()
+
+    h.woken.assert_awaited_once_with(7)
+
+
+async def test_when_a_run_fails_the_next_waiting_run_of_its_pipeline_is_woken_too(harness):
+    h = harness([step(1, "boom")])
+
+    with pytest.raises(RuntimeError):
+        await h.run()
+
+    h.woken.assert_awaited_once_with(7)
+
+
+async def test_a_run_that_was_blocked_or_made_to_wait_wakes_nobody(harness):
+    blocked = harness([step(1, "ok")], breaker("open"))
+    await blocked.run()
+    waiting = harness([step(1, "ok")])
+    waiting.database.claim_error = 'duplicate key value violates unique constraint "uq_pipeline_runs_one_active"'
+    await waiting.run()
+
+    blocked.woken.assert_not_awaited()
+    waiting.woken.assert_not_awaited()
+
+
+# ---- a worker that lost its lease must not write ----
+
+
+def take_over(h, monkeypatch, then_fail=False, name="taken_over"):
+    """A step that plays another worker claiming the run in the middle of this worker's step."""
+
+    async def step_fn(config, context):
+        h.calls.append(name)
+        h.database.run.attempts += 1
+        if then_fail:
+            raise RuntimeError("late failure")
+
+    monkeypatch.setitem(executor.step_registry, name, step_fn)
+
+
+async def test_a_worker_whose_run_was_taken_over_does_not_mark_it_a_success(harness, monkeypatch):
+    h = harness([step(1, "ok")])
+    take_over(h, monkeypatch)
+    h.database.steps = [step(1, "taken_over")]
+
+    result = await h.run()  # no error: the worker just stops
+
+    assert result is h.database.run
+    assert h.database.run.status == "running"  # still the other worker's to finish
+    assert h.database.run.ended_at is None
+    assert h.recorded == [] and h.webhooks == []
+    h.agent.assert_not_awaited()
+    h.woken.assert_not_awaited()  # the pipeline is not free: the other worker has the run
+
+
+async def test_a_worker_whose_run_was_taken_over_does_not_fail_it_or_trip_the_breaker(harness, monkeypatch):
+    closed = breaker("closed", threshold=1)
+    h = harness([step(1, "ok")], closed, failed_runs=99)  # one more failure would open the breaker
+    take_over(h, monkeypatch, then_fail=True)
+    h.database.steps = [step(1, "taken_over")]
+
+    await h.run()  # the late failure is not raised either
+
+    assert h.database.run.status == "running" and h.database.run.error_type is None
+    assert closed.state == "closed"
+    assert h.recorded == [] and h.webhooks == []
+    h.agent.assert_not_awaited()
+
+
+async def test_a_worker_whose_run_was_taken_over_stops_instead_of_retrying(harness, monkeypatch):
+    h = harness([step(1, "ok")])
+    take_over(h, monkeypatch, then_fail=True)
+    h.database.steps = [step(1, "taken_over", retry={"max_retries": 3, "base_delay": 0})]
+
+    await h.run()
+
+    assert h.calls == ["taken_over"]  # the step was not run a second time
+    assert h.database.run.status == "running"  # and not marked retrying
+    assert h.database.run.retry_count == 0
+
+
+async def test_a_run_the_reaper_put_back_in_the_queue_cannot_be_finished_by_the_old_worker(harness, monkeypatch):
+    h = harness([step(1, "ok")])
+
+    async def reaped(config, context):
+        h.database.run.status = "queued"  # the lease ran out and the reaper took the run back
+
+    monkeypatch.setitem(executor.step_registry, "reaped", reaped)
+    h.database.steps = [step(1, "reaped")]
+
+    await h.run()
+
+    assert h.database.run.status == "queued"
+    assert h.recorded == []
+
+
+async def test_a_worker_that_learns_its_lease_is_lost_stops_before_the_next_step(harness, monkeypatch):
+    h = harness([step(1, "ok")])
+    keeper = FakeLeaseKeeper()
+    monkeypatch.setattr(executor, "start_lease_keeper", lambda run_id, attempt: keeper)
+
+    async def lose(config, context):
+        h.calls.append("lose")
+        keeper.lost = True  # the heartbeat found out
+
+    monkeypatch.setitem(executor.step_registry, "lose", lose)
+    h.database.steps = [step(1, "lose"), step(2, "ok")]
+
+    await h.run()
+
+    assert h.calls == ["lose"]  # the second step never ran
+    assert h.database.run.status == "running"
+    assert h.recorded == [] and h.webhooks == []
+
+
+async def test_the_heartbeat_gets_the_attempt_number_of_the_claim_and_the_writes_use_it(harness, monkeypatch):
+    h = harness([step(1, "ok")])
+    h.database.run.attempts = 4  # claimed three times before
+    started = []
+    monkeypatch.setattr(executor, "start_lease_keeper", lambda run_id, attempt: started.append((run_id, attempt)) or FakeLeaseKeeper())
+
+    await h.run()
+
+    assert started == [(1, 5)]
+    assert h.database.run.status == "success" and h.database.run.attempts == 5
+    assert h.recorded[0]["attempt"] == 5
+
+
+# ---- a pipeline that already has a run going ----
+
+BUSY = 'duplicate key value violates unique constraint "uq_pipeline_runs_one_active"'
+
+
+async def test_a_run_whose_pipeline_already_has_a_run_going_is_left_queued_to_wait_its_turn(harness):
+    h = harness([step(1, "ok")], callback_url="https://hook")
+    h.database.claim_error = BUSY
+
+    result = await h.run()  # not an error: the run just waits
+
+    assert result is h.database.run
+    assert h.database.run.status == "queued" and h.database.run.attempts == 0
+    assert h.database.run.updated_at == NOW  # marked as put back, so the reaper tries it again later
+    assert h.calls == [] and h.recorded == [] and h.webhooks == []
+    h.agent.assert_not_awaited()
+    assert h.database.rollbacks == 1  # the failed claim was rolled back before anything else
+
+
+async def test_a_database_error_on_the_claim_that_is_not_about_a_busy_pipeline_is_raised(harness):
+    h = harness([step(1, "ok")])
+    h.database.claim_error = 'duplicate key value violates unique constraint "something_else"'
+
+    with pytest.raises(IntegrityError):
+        await h.run()
+
+    assert h.database.run.status == "queued"
+
+
+async def test_a_busy_pipeline_does_not_block_the_run_when_the_breaker_is_open_and_still_waiting(harness):
+    # a run for an open breaker is blocked without being claimed, so a busy pipeline never matters to it
+    h = harness([step(1, "ok")], breaker("open"))
+    h.database.claim_error = BUSY
+
+    await h.run()
+
+    assert h.database.run.status == "blocked"
+
+
 # ---- a run that cannot be claimed ----
 
 
@@ -537,6 +729,21 @@ async def test_a_failing_diagnostic_agent_does_not_change_the_result_or_stop_the
 
     assert result.status == "success"
     assert h.webhooks == [("https://hook", 1, 7, 3, "success", None)]
+
+
+async def test_an_agent_that_hangs_is_cut_off_and_the_webhook_still_goes(harness, monkeypatch):
+    h = harness([step(1, "boom")], callback_url="https://hook")
+    monkeypatch.setattr(executor, "DIAGNOSTIC_TIMEOUT_SECONDS", 0.05)
+
+    async def hangs(run_context):
+        await asyncio.sleep(30)
+
+    h.agent.side_effect = hangs
+
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(h.run(), timeout=5)  # the run's own error, not the agent's timeout
+
+    assert h.webhooks == [("https://hook", 1, 7, 3, "failed", None)]  # no recommendation, but the webhook went
 
 
 async def test_the_agent_runs_after_a_failure_and_its_recommendation_goes_to_the_webhook(harness):
