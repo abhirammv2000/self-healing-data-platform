@@ -54,9 +54,25 @@ python -m worker.app.main                              # worker, in a second ter
 
 Run the tests with `pip install -r requirements-dev.txt` and `pytest tests`, and lint with `ruff check .`. All commands run from the project root. More setup detail is in [docs/SETUP.md](docs/SETUP.md).
 
+## Operator console
+
+`console/` is a React and TypeScript app for the person who decides what the agent recommended. It shows the failed runs waiting for a decision, with the failure, the run's error and the agent's reasoning, and says what Apply will do before you press it: start a new run, pause the schedule, or only record the decision. It also lists pipelines with their circuit breaker state and the latest runs, and refreshes every 5 seconds.
+
+```bash
+cd console
+npm install
+npm run dev          # http://localhost:5173, calls the control plane on localhost:8000
+npm test             # 8 tests
+```
+
+Sign in with a tenant id and one of its API keys. The key is kept in the tab's session storage and sent as `X-API-Key`. The control plane has no CORS setup, so the dev server forwards `/api` to it; set `API_TARGET` if it is not on `localhost:8000`.
+
+Checked against the real control plane and worker in Docker. With no model key the agent fell back to `escalate` for both failed runs, which is its designed fallback, so I added one `retry_with_backoff` recommendation by hand. Applying it started a new run with the idempotency key `recommendation-3`, and when two tabs decided the same recommendation the second was refused with "this recommendation is already dismissed" and said so on screen.
+
 ## Layout
 
 ```
+console/         React and TypeScript operator console
 control_plane/   FastAPI API: models, routes, schemas, services
 worker/          queue consumer, step handlers and the diagnostic agent (worker/app/agent)
 shared/          database, Redis, config, embeddings, webhooks, observability
