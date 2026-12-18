@@ -33,6 +33,26 @@ jobs:
         # since a few modules build DB engines/API clients at import time.
         run: pytest tests -v
 
+  console:
+    name: Console
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: console/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx vite build
+
   integration:
     name: Integration tests
     # The same tests plus the ones that need a real Postgres and a real Redis: a run is not lost when the queue is down
