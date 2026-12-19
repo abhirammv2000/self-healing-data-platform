@@ -21,7 +21,7 @@ class RetrievedChunk(BaseModel):
 
     Written by retrieval_node, read by recovery_planning_node. The node renders these into a numbered list in the Recovery Planning prompt, and the LLM is instructed to cite them by source_ref in its explanation.
     """
-    source_type: Literal["past_run", "past_recommendation", "runbook"]=Field(description="Which kind of source produced this chunk. The Recovery Planning prompt uses this to weight or contextualize the citation — "
+    source_type: Literal["past_run", "past_recommendation", "runbook"]=Field(description="Which kind of source produced this chunk. The Recovery Planning prompt uses this to weight or contextualize the citation: "
                     "runbook chunks are operational knowledge, past_run/past_recommendation chunks are tenant-specific history.")
     source_ref: str=Field(description="Citation handle. For runbooks, this is 'filename.md#section'. For incidents, 'run_id=N' or 'rec_id=N'. The agent uses this string verbatim when citing sources in its explanation field.")
     chunk_text: str=Field(description="The exact text that was embedded. Passed through to the LLM so it can reason over the content, not just the citation.")
