@@ -21,7 +21,7 @@ RecommendedAction=Literal["retry", "retry_with_backoff", "schema_evolution", "re
 class LogAnalysisOutput(BaseModel):
     """Output of the Log Analysis node.
 
-    This node DESCRIBES what happened — it does NOT classify or recommend. That separation is intentional: if this node also classified, the downstream classification node would just be 
+    This node DESCRIBES what happened. It does NOT classify or recommend. That separation is intentional: if this node also classified, the downstream classification node would just be 
     rubber-stamping its conclusion. Keeping interpretation and categorization in different nodes gives each LLM call a single, focused job.
     """
 
@@ -31,12 +31,12 @@ class LogAnalysisOutput(BaseModel):
                     "Examples: 'failed on first attempt with no retries configured', "
                     "'failed 3 times with the same error after exponential backoff', "
                     "'succeeded on retry attempt 2 but then a later step failed'. "
-                    "This is the interpretive piece — describe what the attempt trail tells you.", min_length=10, max_length=500)
+                    "This is the interpretive piece: describe what the attempt trail tells you.", min_length=10, max_length=500)
     error_interpretation: str=Field(description="What the error type and message semantically suggest about the root cause. "
-                    "Stay descriptive — say what the error LOOKS like, not what category it belongs to. "
+                    "Stay descriptive. Say what the error LOOKS like, not what category it belongs to. "
                     "Example: 'A connection timeout while fetching from an external HTTP source' "
                     "rather than 'a network failure'.", min_length=10, max_length=500)
-    notable_signals: List[str]=Field(default_factory=list,description="Optional free-form list of anything else worth flagging — timing anomalies, "
+    notable_signals: List[str]=Field(default_factory=list,description="Optional free-form list of anything else worth flagging, such as timing anomalies, "
                     "partial completion indicators, unusual config values, etc. Empty list if nothing stands out. "
                     "Also used as a breadcrumb channel: degraded outputs include sentinel strings like 'log_analysis_failed'.")
 
@@ -54,7 +54,7 @@ class ClassificationOutput(BaseModel):
     confidence: float=Field(description="How confident the classification is, on a 0.0 to 1.0 scale. "
                     "Anchor: 0.9+ when error type and message are unambiguous (e.g. 'ConnectionTimeout' clearly maps to 'network'). "
                     "0.5-0.8 when evidence points to a category but isn't airtight. "
-                    "Below 0.5 when the evidence is conflicting or weak — in those cases lean toward 'unknown'.", ge=0.0, le=1.0)
+                    "Below 0.5 when the evidence is conflicting or weak, and in those cases lean toward 'unknown'.", ge=0.0, le=1.0)
     reasoning: str=Field(description="Why this classification was chosen, grounded in the log analysis output and original error metadata. "
                     "Reference specific signals (error type, failed step, attempt pattern).", min_length=20, max_length=1000)
 
@@ -62,7 +62,7 @@ class ClassificationOutput(BaseModel):
 class RecoveryPlanOutput(BaseModel):
     """Output of the Recovery Planning node.
 
-    This is the node whose output most directly drives operator behavior — the
+    This is the node whose output most directly drives operator behavior. The
     recommended_action is the concrete suggestion, and the explanation is what
     a human reads to decide whether to apply or dismiss the recommendation.
     """
@@ -70,6 +70,6 @@ class RecoveryPlanOutput(BaseModel):
     recommended_action: RecommendedAction=Field(description="The specific recovery action to recommend. Must be one of the allowed values.")
     explanation: str=Field(description="A clear, prose explanation that weaves together the log analysis, classification, and your recovery reasoning. "
                     "This will be shown to a human operator and stored in the AgentRecommendation.explanation column. "
-                    "Reference specific evidence — failed step, error type, classification, attempt pattern. "
+                    "Reference specific evidence: failed step, error type, classification, attempt pattern. "
                     "If the upstream nodes produced degraded outputs (e.g. classification='unknown' with confidence 0.0), "
                     "acknowledge that and lean toward 'escalate'.", min_length=20, max_length=2000)

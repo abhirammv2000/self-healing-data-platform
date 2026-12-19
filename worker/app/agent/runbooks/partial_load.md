@@ -15,25 +15,25 @@ The distinguishing characteristic of partial load failures versus other load fai
 - Transaction was killed by a warehouse admin operation, deployment, or maintenance window
 - The destination table's write semantics are not transactional (e.g., row-by-row insert without an outer transaction) and the failure occurred after some rows committed
 - Worker process was terminated mid-load (kubelet eviction, OOM kill) leaving the warehouse-side transaction in limbo
-- Schema or constraint violation occurred on a specific row partway through the load — earlier rows succeeded, the violating row aborted the rest
+- Schema or constraint violation occurred on a specific row partway through the load: earlier rows succeeded, the violating row aborted the rest
 
 ## Recommended Recovery Actions
 
-`replay_from_raw` is the canonical action for partial load failures. The raw ingested data is preserved on disk (per our ingestion step), and re-running just the load step from that snapshot avoids re-fetching from the source and avoids re-running expensive transformations. Crucially, our load step uses `if_exists='replace'` semantics — the replay will overwrite any partial state in the destination table, restoring consistency.
+`replay_from_raw` is the canonical action for partial load failures. The raw ingested data is preserved on disk (per our ingestion step), and re-running just the load step from that snapshot avoids re-fetching from the source and avoids re-running expensive transformations. Crucially, our load step uses `if_exists='replace'` semantics. The replay will overwrite any partial state in the destination table, restoring consistency.
 
-`retry_with_backoff` is acceptable when the failure pattern strongly suggests transient warehouse instability (intermittent connection drops, transient resource pressure) and the destination table is known to be replaceable rather than append-only. With our current `if_exists='replace'` load semantics, retry is reasonably safe — but `replay_from_raw` is more explicit about intent and avoids re-running upstream steps.
+`retry_with_backoff` is acceptable when the failure pattern strongly suggests transient warehouse instability (intermittent connection drops, transient resource pressure) and the destination table is known to be replaceable rather than append-only. With our current `if_exists='replace'` load semantics, retry is reasonably safe, but `replay_from_raw` is more explicit about intent and avoids re-running upstream steps.
 
-`escalate` is appropriate when the partial load failure references warehouse-side schema violations, constraint failures, or persistent resource issues. These are not transient and a human needs to look. Also escalate when the same pipeline has had multiple partial load failures in a short window — a pattern of partial loads suggests deeper warehouse or worker instability.
+`escalate` is appropriate when the partial load failure references warehouse-side schema violations, constraint failures, or persistent resource issues. These are not transient and a human needs to look. Also escalate when the same pipeline has had multiple partial load failures in a short window. A pattern of partial loads suggests deeper warehouse or worker instability.
 
 Avoid `retry` (without backoff) for partial load failures. If the cause was warehouse resource pressure, an immediate retry will likely fail the same way.
 
 ## When To Escalate
 
-- Partial load failure references a constraint violation, schema violation, or referential integrity error — these are deterministic and will recur on retry
-- Multiple partial loads on the same pipeline within a short window — suggests warehouse-side instability beyond a single transient issue
-- The destination table is append-only or transactional consistency cannot be guaranteed via replace — replay may not safely restore state
-- The error message indicates the warehouse-side transaction state is unknown — manual inspection of the destination table is warranted before automated recovery
-- Worker process was killed (not a warehouse-side failure) — escalate to investigate worker stability
+- Partial load failure references a constraint violation, schema violation, or referential integrity error: these are deterministic and will recur on retry
+- Multiple partial loads on the same pipeline within a short window: suggests warehouse-side instability beyond a single transient issue
+- The destination table is append-only or transactional consistency cannot be guaranteed via replace: replay may not safely restore state
+- The error message indicates the warehouse-side transaction state is unknown: manual inspection of the destination table is warranted before automated recovery
+- Worker process was killed (not a warehouse-side failure): escalate to investigate worker stability
 
 ## Examples
 
@@ -44,7 +44,7 @@ A pipeline failed at the `load` step with `error_type=LoadStepError` and `error_
 A pipeline failed at the `load` step with `error_type=LoadStepError` and `error_message="Failed to write table to data warehouse: query exceeded memory limit, transaction aborted"`. The warehouse has been under heavy load from other tenants. Recommendation: `retry_with_backoff`. Resource pressure is likely transient and a backed-off retry should land when load has eased. If it recurs, the table size may be exceeding warehouse capacity and a human should consider chunked loads.
 
 **Example 3: Constraint violation mid-load**
-A pipeline failed at the `load` step with `error_type=LoadStepError` and `error_message="Failed to write table to data warehouse: unique constraint violated on row 12847"`. Recommendation: `escalate`. This is not transient — a specific row violates a destination constraint, and retrying will fail identically. A human needs to investigate the data and either adjust the transformation to deduplicate, relax the constraint, or correct the source.
+A pipeline failed at the `load` step with `error_type=LoadStepError` and `error_message="Failed to write table to data warehouse: unique constraint violated on row 12847"`. Recommendation: `escalate`. This is not transient. A specific row violates a destination constraint, and retrying will fail identically. A human needs to investigate the data and either adjust the transformation to deduplicate, relax the constraint, or correct the source.
 
 **Example 4: Worker terminated mid-load**
 A pipeline's most recent run shows `status=failed` with `error_type=LoadStepError` and `error_message="Worker process terminated"`. The destination table state is unknown. Recommendation: `escalate`. Before any automated retry, a human should verify the destination table state to ensure a replay won't leave duplicates or other inconsistencies. After verification, `replay_from_raw` may be appropriate, but the verification step is not safely automatable.
