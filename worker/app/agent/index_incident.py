@@ -51,7 +51,7 @@ def _summarize_attempt_pattern(step_attempts: list[dict]) -> str:
     return f"failed {n} times with varying errors after retries"
 
 
-def _build_run_failure_text(run_context: dict) -> str:
+def build_run_failure_text(run_context: dict) -> str:
     """Synthesize the embedding text for a past_run row.
 
     Raw error strings embed poorly because they're too thin: "ConnectionTimeout" alone embeds as a generic timeout concept.
@@ -86,7 +86,7 @@ def _build_recommendation_text(failure_classification: str,recommended_action: s
 
 
 def _extract_failed_step(run_context: dict) -> str:
-    """Same logic as inside _build_run_failure_text, pulled out so we can put failed_step in meta without duplicating the synthesis call."""
+    """Same logic as inside build_run_failure_text, pulled out so we can put failed_step in meta without duplicating the synthesis call."""
     for attempt in reversed(run_context.get("step_attempts", [])):
         if attempt.get("status")=="failed":
             return attempt.get("step_type", "unknown")
@@ -116,7 +116,7 @@ async def index_incident(run_context: dict,recommendation_id: int,failure_classi
             return
 
         failed_step=_extract_failed_step(run_context)
-        run_failure_text=_build_run_failure_text(run_context)
+        run_failure_text=build_run_failure_text(run_context)
         recommendation_text=_build_recommendation_text(failure_classification, recommended_action, explanation)
 
         #batch-embed both texts in one API call. Saves a round-trip vs. embedding each separately.

@@ -2,12 +2,13 @@ import json
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from sqlalchemy.exc import SQLAlchemyError
+from shared.config import DIAGNOSTIC_AGENT_MODE
 from shared.db import async_session
 from shared.observability import get_logger, get_tracer
 from shared import metrics
 from control_plane.app.models.agent_recommendations import AgentRecommendation
 from worker.app.agent.state import DiagnosticState
-from worker.app.agent.nodes import (log_analysis_node,classification_node,recovery_planning_node,)
+from worker.app.agent.nodes import (log_analysis_node,classification_node,recovery_planning_node,single_agent_node,)
 from worker.app.agent.retrieval_node import retrieval_node
 import asyncio
 from worker.app.agent.index_incident import index_incident
@@ -56,7 +57,21 @@ def _build_graph():
     return graph.compile(checkpointer=MemorySaver())
 
 
-_compiled_graph=_build_graph()
+def _build_single_agent_graph():
+    """The single-agent version: retrieval, then one call. It fills the same state fields as the graph above.
+
+    See docs/SINGLE_VS_MULTI_AGENT.md for how the two compare.
+    """
+    graph=StateGraph(DiagnosticState)
+    graph.add_node("retrieval", retrieval_node)
+    graph.add_node("single_agent", single_agent_node)
+    graph.set_entry_point("retrieval")
+    graph.add_edge("retrieval", "single_agent")
+    graph.add_edge("single_agent", END)
+    return graph.compile(checkpointer=MemorySaver())
+
+
+_compiled_graph=_build_single_agent_graph() if DIAGNOSTIC_AGENT_MODE=="single" else _build_graph()
 
 
 # ============================================================================
