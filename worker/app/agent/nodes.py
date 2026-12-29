@@ -2,8 +2,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from shared.config import GOOGLE_API_KEY, GEMINI_MODEL
 from shared.observability import get_logger
 from worker.app.agent.state import (DiagnosticState,log_analysis_sentinel,classification_sentinel,recovery_plan_sentinel,)
-from worker.app.agent.schemas import (LogAnalysisOutput,ClassificationOutput,RecoveryPlanOutput,)
-from worker.app.agent.prompts import (log_analysis_prompt,classification_prompt,recovery_planning_prompt,tool_decision_prompt,render_retrieved_context,)
+from worker.app.agent.schemas import (LogAnalysisOutput,ClassificationOutput,RecoveryPlanOutput,DiagnosisOutput,)
+from worker.app.agent.prompts import (log_analysis_prompt,classification_prompt,recovery_planning_prompt,tool_decision_prompt,single_agent_prompt,render_retrieved_context,)
 from worker.app.agent.tools import get_circuit_breaker_state
 from worker.app.agent.usage import TokenUsageHandler, node_tag
 
@@ -19,21 +19,36 @@ _llm=ChatGoogleGenerativeAI(model=GEMINI_MODEL,google_api_key=GOOGLE_API_KEY,tem
 
 #each node gets its own structured chain, built once at module load.
 #with_structured_output() per node constrains each LLM call to produce JSON matching
-#its specific output schema, so the model cannot return the wrong shape. This is
-#the reliability win that makes multi-node graphs viable: each call has a tight constraint
-#instead of one big call trying to populate everything.
+#its specific output schema, so the model cannot return the wrong shape.
 
 #each chain is tagged with its node name so the token counter in usage.py can say which node spent the tokens.
-_log_analysis_chain=(log_analysis_prompt|_llm.with_structured_output(LogAnalysisOutput)).with_config(tags=[node_tag("log_analysis")])
-_classification_chain=(classification_prompt|_llm.with_structured_output(ClassificationOutput)).with_config(tags=[node_tag("classification")])
-_recovery_planning_chain=(recovery_planning_prompt|_llm.with_structured_output(RecoveryPlanOutput)).with_config(tags=[node_tag("recovery_planning")])
+def build_chains(llm) -> dict:
+    """The chain for every node, by the module attribute it is stored in.
 
-#separate chain for the tool-decision step ahead of recovery planning: bind_tools() and
-#with_structured_output() don't compose into a single chain, so this is a separate call whose
-#(possible) tool result gets rendered into the final chain's tool_results_block input above,
-#the same way retrieved_context_block already works. See tools.py and the TOOL_DECISION_*
-#prompts in prompts.py for why this specific tool exists.
-_tool_decision_chain=(tool_decision_prompt|_llm.bind_tools([get_circuit_breaker_state])).with_config(tags=[node_tag("tool_decision")])
+    A function rather than four assignments, so eval/agent_comparison.py can build the same chains on another
+    model and time each one, without keeping a second copy of how they are put together.
+    """
+    return {
+        "_log_analysis_chain": (log_analysis_prompt|llm.with_structured_output(LogAnalysisOutput)).with_config(tags=[node_tag("log_analysis")]),
+        "_classification_chain": (classification_prompt|llm.with_structured_output(ClassificationOutput)).with_config(tags=[node_tag("classification")]),
+        "_recovery_planning_chain": (recovery_planning_prompt|llm.with_structured_output(RecoveryPlanOutput)).with_config(tags=[node_tag("recovery_planning")]),
+        #separate chain for the tool-decision step ahead of recovery planning: bind_tools() and
+        #with_structured_output() don't compose into a single chain, so this is a separate call whose
+        #(possible) tool result gets rendered into the final chain's tool_results_block input above,
+        #the same way retrieved_context_block already works. See tools.py and the TOOL_DECISION_*
+        #prompts in prompts.py for why this specific tool exists.
+        "_tool_decision_chain": (tool_decision_prompt|llm.bind_tools([get_circuit_breaker_state])).with_config(tags=[node_tag("tool_decision")]),
+        #the one call the single-agent version makes. See single_agent_node below
+        "_single_agent_chain": (single_agent_prompt|llm.with_structured_output(DiagnosisOutput)).with_config(tags=[node_tag("single_agent")]),
+    }
+
+
+_chains=build_chains(_llm)
+_log_analysis_chain=_chains["_log_analysis_chain"]
+_classification_chain=_chains["_classification_chain"]
+_recovery_planning_chain=_chains["_recovery_planning_chain"]
+_tool_decision_chain=_chains["_tool_decision_chain"]
+_single_agent_chain=_chains["_single_agent_chain"]
 
 
 # ============================================================================
@@ -179,3 +194,40 @@ async def recovery_planning_node(state: DiagnosticState) -> dict:
     except Exception as e:
         log.warning("recovery_planning_failed_using_sentinel", run_id=run_id, error=str(e))
         return {"recovery_plan": recovery_plan_sentinel()}
+
+
+async def single_agent_node(state: DiagnosticState) -> dict:
+    """The single-agent version: one call that classifies the failure and recommends the action.
+
+    Reads: error_type, error_message, run_context_json, pipeline_id, run_id, retrieved_context
+    Writes: classification and recovery_plan, the same two outputs the other nodes write between them, so
+    everything after the graph (saving the row, the webhook, indexing) does not know which version ran.
+
+    The circuit breaker state is looked up by this code every time. It is one indexed read, so asking the model
+    whether to do it costs far more than doing it.
+    """
+    run_id=state["run_id"]
+    try:
+        breaker_state=await get_circuit_breaker_state.ainvoke({"pipeline_id": state["pipeline_id"]})
+    except Exception as e:
+        log.warning("single_agent_breaker_check_failed", run_id=run_id, error=str(e))
+        breaker_state="The circuit breaker state could not be read."
+
+    try:
+        result: DiagnosisOutput=await _single_agent_chain.ainvoke({
+            "pipeline_id": state["pipeline_id"],
+            "run_id": run_id,
+            "error_type": state["error_type"],
+            "error_message": state["error_message"],
+            "run_context_json": state["run_context_json"],
+            "retrieved_context_block": render_retrieved_context(state["retrieved_context"]),
+            "breaker_state": breaker_state,
+        })
+        log.info("single_agent_completed", run_id=run_id, classification=result.failure_classification, recommended_action=result.recommended_action)
+        return {
+            "classification": ClassificationOutput(failure_classification=result.failure_classification, confidence=result.confidence, reasoning=result.what_happened),
+            "recovery_plan": RecoveryPlanOutput(recommended_action=result.recommended_action, explanation=result.explanation),
+        }
+    except Exception as e:
+        log.warning("single_agent_failed_using_sentinel", run_id=run_id, error=str(e))
+        return {"classification": classification_sentinel(), "recovery_plan": recovery_plan_sentinel()}

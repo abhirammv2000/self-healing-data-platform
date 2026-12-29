@@ -37,7 +37,7 @@ diagnostic_agent_recommendations_total = Counter(
 diagnostic_agent_llm_tokens_total = Counter(
     "diagnostic_agent_llm_tokens_total",
     "Tokens the diagnostic agent's Gemini calls used, by node. Not a dollar cost: multiply by your model's price.",
-    ["node", "direction"],  # node: log_analysis, classification, recovery_planning, tool_decision; direction: input, output
+    ["node", "direction"],  # node: log_analysis, classification, recovery_planning, tool_decision, single_agent; direction: input, output
 )
 
 circuit_breaker_transitions_total = Counter(

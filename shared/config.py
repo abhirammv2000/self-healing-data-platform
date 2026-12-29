@@ -59,6 +59,16 @@ DIAGNOSTIC_TIMEOUT_SECONDS = _positive_int("DIAGNOSTIC_TIMEOUT_SECONDS", 120)
 # recommendation
 DIAGNOSTIC_TIMEOUT_SECONDS = _positive_int("DIAGNOSTIC_TIMEOUT_SECONDS", 120)
 
+def _one_of(name, allowed, default):
+    value = (os.getenv(name) or default).strip().lower()
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
+    return value
+
+
+# "multi" runs log analysis, classification and recovery planning as separate model calls. "single" makes one call
+DIAGNOSTIC_AGENT_MODE = _one_of("DIAGNOSTIC_AGENT_MODE", ("multi", "single"), "multi")
+
 # the largest file an ingestion step downloads, in megabytes
 MAX_DOWNLOAD_MB = _positive_int("MAX_DOWNLOAD_MB", 100)
 

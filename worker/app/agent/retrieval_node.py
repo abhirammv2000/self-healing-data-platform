@@ -15,10 +15,13 @@ retrieved context" just as they would for a real empty result. Recovery planning
 the empty case on purpose.
 """
 
+import json
+
 from sqlalchemy import text
 from shared.db import async_session
 from shared.embeddings import embed_text_async
 from shared.observability import get_logger
+from worker.app.agent.index_incident import build_run_failure_text
 from worker.app.agent.state import DiagnosticState, RetrievedChunk
 
 log=get_logger(__name__)
@@ -51,6 +54,11 @@ def _build_query(state: DiagnosticState) -> str:
     failure_classification=classification.failure_classification if classification else "unknown"
     failed_step=log_analysis.failed_step if log_analysis else "unknown"
     attempt_pattern=log_analysis.attempt_pattern if log_analysis else "unknown"
+
+    #the single-agent version searches before any model has run, so there is nothing upstream to build from. It uses
+    #the same text a past run is indexed under, which the attempt trail gives without a model.
+    if classification is None and log_analysis is None and state.get("run_context_json"):
+        return build_run_failure_text(json.loads(state["run_context_json"]))
 
     return (f"{failure_classification} failure during {failed_step} step.\nError: {error_type} - {error_message}\nPattern: {attempt_pattern}")
 

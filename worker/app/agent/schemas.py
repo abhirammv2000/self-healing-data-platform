@@ -73,3 +73,18 @@ class RecoveryPlanOutput(BaseModel):
                     "Reference specific evidence: failed step, error type, classification, attempt pattern. "
                     "If the upstream nodes produced degraded outputs (e.g. classification='unknown' with confidence 0.0), "
                     "acknowledge that and lean toward 'escalate'.", min_length=20, max_length=2000)
+
+
+class DiagnosisOutput(BaseModel):
+    """Output of the single-agent version, which makes one call instead of up to four.
+
+    what_happened comes first on purpose: the model writes down what the attempt trail shows before it has to
+    pick a category, which is what the log analysis node was for.
+    """
+
+    what_happened: str=Field(description="Which step failed, what the attempt trail shows and what the error looks like. Two sentences at most.", min_length=20, max_length=1000)
+    failure_classification: FailureClassification=Field(description="The category of failure. Must be one of the allowed values.")
+    confidence: float=Field(description="How confident the classification is, on a 0.0 to 1.0 scale.", ge=0.0, le=1.0)
+    recommended_action: RecommendedAction=Field(description="The specific recovery action to recommend. Must be one of the allowed values.")
+    explanation: str=Field(description="Why this action, for the operator who decides whether to apply it. Reference specific evidence: failed step, error type, "
+                    "classification, attempt pattern.", min_length=20, max_length=2000)

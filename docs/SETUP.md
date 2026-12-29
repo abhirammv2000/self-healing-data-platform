@@ -56,6 +56,7 @@ All configuration is read from environment variables (loaded from `.env` via `py
 | `ENV` | Environment label (default `dev`). With `production`, the two secrets must be 16+ characters and different. |
 | `ALLOW_PRIVATE_URLS` | Default `false`: a pipeline source or webhook may not point at a private address. Set `true` for local development, where the example sources are on `localhost`. See [PRODUCTION.md](PRODUCTION.md). |
 | `MAX_DOWNLOAD_MB`, `DIAGNOSTIC_TIMEOUT_SECONDS` | Optional. The largest file an ingestion step downloads (100) and how long the diagnostic agent may take (120). |
+| `DIAGNOSTIC_AGENT_MODE` | Optional. `multi` (the default) makes four model calls for each diagnosis, `single` makes one. See [SINGLE_VS_MULTI_AGENT.md](SINGLE_VS_MULTI_AGENT.md). |
 
 Both programs check these at startup and stop, naming every setting that is missing, instead of failing on the first request that needs one.
 | `RUN_LEASE_SECONDS`, `REAPER_INTERVAL_SECONDS`, `ENQUEUE_VISIBILITY_SECONDS`, `RUN_MAX_ATTEMPTS`, `SCHEDULER_INTERVAL_SECONDS`, `WORKER_METRICS_PORT` | Optional. How the worker recovers lost runs and fires schedules, and the port it serves metrics on. Defaults and meaning are in [RELIABILITY.md](RELIABILITY.md#settings). |
