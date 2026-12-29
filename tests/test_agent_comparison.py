@@ -150,7 +150,7 @@ async def test_a_diagnosis_that_fell_back_is_marked(install):
     single = await ac.diagnose("single", NEW[0], routes)
     assert multi["degraded"] == ["log_analysis"]
     assert single["degraded"] == ["classification", "recovery_plan"]
-    assert multi["calls"][0]["error"] == "RuntimeError"
+    assert multi["calls"][0]["error"].startswith("RuntimeError")
 
 
 async def test_diagnoses_running_together_do_not_mix(install):
@@ -176,7 +176,7 @@ async def test_a_run_stops_at_the_limit_and_goes_on_later(install, tmp_path, mon
     first = ac.load(tmp_path / "out.jsonl")
     spent = sum(ac.cost(r, PRICES) for r in first)
     assert 0.005 <= spent < 0.005 + 4 * 0.0006 + 1e-9  # over by one diagnosis at most
-    assert "stopped at the $0.005 limit" in capsys.readouterr().out
+    assert "limit $0.005" in capsys.readouterr().out
 
     await ac.run(run_args(tmp_path, max_usd=0.005))
     assert ac.load(tmp_path / "out.jsonl") == first  # money already spent counts
@@ -185,6 +185,18 @@ async def test_a_run_stops_at_the_limit_and_goes_on_later(install, tmp_path, mon
     everything = ac.load(tmp_path / "out.jsonl")
     assert len(everything) == 20
     assert len({(r["case"], r["arm"], r["repeat"]) for r in everything}) == 20
+
+
+async def test_a_call_the_service_refuses_stops_the_run_and_is_not_scored(install, tmp_path, monkeypatch):
+    refuse = RuntimeError("402 prepayment credits are depleted")
+    install(classification=lambda i: refuse, single_agent=lambda i: refuse)
+    monkeypatch.setattr(ac, "make_llm", lambda *a: None)
+    monkeypatch.setitem(ac.PRICES, "gemini-3.6-flash", PRICES)
+    args = run_args(tmp_path, max_usd=100)
+    await ac.run(args)
+    assert not (tmp_path / "out.jsonl").exists()
+    [refused] = ac.load(tmp_path / "out.errors.jsonl")
+    assert "402" in json.dumps(refused["calls"])
 
 
 async def test_a_paid_model_without_a_price_is_refused(tmp_path):

@@ -6,7 +6,8 @@
 
 A Gemini run costs money. --max-usd is a hard limit: the run stops before the next diagnosis once the tokens used so
 far, thinking tokens included, are worth that much. Results are appended to a file as they arrive, so a stopped run
-goes on where it left off.
+goes on where it left off. A call the service refuses (no credit left, rate limit, outage) also stops the run and is kept
+in a separate .errors file, because it says nothing about either version.
 
 Both versions run through the real nodes in worker/app/agent/nodes.py. Two things are replaced, the same way for both:
 the retrieved context comes from the case instead of pgvector, and the circuit breaker tool answers from the case
@@ -83,7 +84,7 @@ class Meter(BaseCallbackHandler):
             "seconds": round(time.perf_counter() - started, 3) if started else 0.0,
             "input_tokens": 0,
             "output_tokens": 0,
-            "error": type(error).__name__,
+            "error": f"{type(error).__name__}: {str(error)[:300]}",
         })
 
 
@@ -225,7 +226,8 @@ async def run(args):
     out = Path(args.out) if args.out else RESULTS_DIR / f"{args.provider}_{re.sub(r'[^A-Za-z0-9.-]', '-', args.model)}.jsonl"
     done = load(out) if out.exists() else []
     finished = {(r["case"], r["arm"], r["repeat"]) for r in done}
-    spent = sum(cost(r, prices) for r in done)
+    errors = out.with_suffix(".errors.jsonl")
+    spent = sum(cost(r, prices) for r in done + (load(errors) if errors.exists() else []))
     routes = install(make_llm(args.provider, args.model))
 
     todo = [(repeat, case, arm) for repeat in range(args.repeats) for case in cases for arm in ARMS
@@ -245,15 +247,23 @@ async def run(args):
                 return
             record = {**await diagnose(arm, case, routes), "repeat": repeat, "model": args.model}
             spent += cost(record, prices)
-            with out.open("a", encoding="utf-8") as f:
+            refused = [c["error"] for c in record["calls"] if "error" in c]
+            if refused:
+                # the nodes turn this into a sentinel answer, which would be scored as a wrong diagnosis
+                stopped = True
+                print(f"  the service refused a call for {case.id}, so the run stops: {refused[0]}", flush=True)
+            with (errors if refused else out).open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
+            if refused:
+                return
             ok = "ok " if is_right(record, "both") else "   "
             print(f"  {ok} {arm:6} {case.id:52} {record['classification']}/{record['action']} {record['seconds']}s ${spent:.4f}", flush=True)
 
     await asyncio.gather(*(one(*t) for t in todo))
     if stopped:
-        print(f"stopped at the ${args.max_usd} limit")
-    print_report(load(out), prices)
+        print(f"stopped early, ${spent:.4f} spent, limit ${args.max_usd}")
+    if out.exists():
+        print_report(load(out), prices)
 
 
 # ---- scoring ----
